@@ -39,6 +39,8 @@ extern "C" {
 #include <cassert>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <string>
 #include <iterator>
 
 namespace RichMd
@@ -635,6 +637,151 @@ void Renderer::BLOCK_P(bool)
 	// Inter-block spacing is handled centrally in block() on enter.
 }
 
+void (*TableLog)(const char*) = nullptr;
+
+// The columns' natural widths, measured on a parse of its own before the render: ImGui would take them from the
+// width of the wrapped text in the table's first frames, which depends on the widths the cells had then (a column
+// could settle at one character). Per table of the text, per column: {longest word, longest line}.
+namespace {
+using TableMetrics = std::vector<std::vector<std::pair<float, float>>>;
+
+struct MetricsScan {
+	TableMetrics tables;
+	int col = -1;       // the column of the cell being read, -1 outside a cell
+	int next_col = 0;
+	float line = 0;     // the cell's text so far, in one line
+	float word = 0;     // the word being read
+	std::string pending; // the word's characters so far
+
+	void add(const char* s, size_t n) {
+		for (size_t i = 0; i < n; ++i) {
+			if (s[i] == ' ' || s[i] == '\n' || s[i] == '\t') {
+				flush_word();
+				line += ImGui::CalcTextSize(" ").x;
+			} else
+				pending += s[i];
+		}
+	}
+	void flush_word() {
+		if (pending.empty())
+			return;
+		const float w = ImGui::CalcTextSize(pending.c_str()).x;
+		word = std::max(word, w);
+		line += w;
+		pending.clear();
+	}
+	void end_cell() {
+		if (col < 0 || tables.empty())
+			return;
+		flush_word();
+		auto& cols = tables.back();
+		if (col < (int)cols.size()) {
+			cols[col].first = std::max(cols[col].first, word);
+			cols[col].second = std::max(cols[col].second, line);
+		}
+		col = -1;
+		line = word = 0;
+	}
+};
+
+TableMetrics measure_tables(const char* str, const char* str_end, unsigned flags)
+{
+	MetricsScan scan;
+	MD_PARSER p = {};
+	p.abi_version = 0;
+	p.flags = flags;
+	p.enter_block = [](MD_BLOCKTYPE t, void* d, void* u) {
+		auto* s = static_cast<MetricsScan*>(u);
+		if (t == MD_BLOCK_TABLE)
+			s->tables.emplace_back(((MD_BLOCK_TABLE_DETAIL*)d)->col_count, std::make_pair(0.0f, 0.0f));
+		else if (t == MD_BLOCK_TR)
+			s->next_col = 0;
+		else if (t == MD_BLOCK_TH || t == MD_BLOCK_TD) {
+			s->col = s->next_col++;
+			s->line = s->word = 0;
+			s->pending.clear();
+		}
+		return 0;
+	};
+	p.leave_block = [](MD_BLOCKTYPE t, void*, void* u) {
+		if (t == MD_BLOCK_TH || t == MD_BLOCK_TD)
+			static_cast<MetricsScan*>(u)->end_cell();
+		return 0;
+	};
+	p.enter_span = [](MD_SPANTYPE, void*, void*) { return 0; };
+	p.leave_span = [](MD_SPANTYPE, void*, void*) { return 0; };
+	p.text = [](MD_TEXTTYPE t, const MD_CHAR* text, MD_SIZE size, void* u) {
+		auto* s = static_cast<MetricsScan*>(u);
+		if (s->col < 0)
+			return 0;
+		if (t == MD_TEXT_SOFTBR || t == MD_TEXT_BR)
+			s->add(" ", 1);
+		else if (t != MD_TEXT_NULLCHAR)
+			s->add(text, size);
+		return 0;
+	};
+	md_parse(str, (MD_SIZE)(str_end - str), &p, &scan);
+	return std::move(scan.tables);
+}
+
+// Stretch weights, in pixels, for a table that has `avail` to spread: every column its longest line when they all
+// fit; else its longest word, and the rest shared out by how much more each would take.
+std::vector<float> table_weights(const std::vector<std::pair<float, float>>& cols, float avail, float pad)
+{
+	// a word longer than a column's equal share (a hash, a path) breaks anyway: it must not starve the others
+	const float cap = std::max(avail, 1.0f) / (float)std::max<size_t>(cols.size(), 1);
+	std::vector<std::pair<float, float>> c2;  // {shortest, longest}, without the padding
+	float sum_min = 0, sum_max = 0, sum_extra = 0;
+	for (const auto& c : cols) {
+		const float lo = std::min(c.first, cap - pad), hi = std::max(c.second, lo);
+		c2.emplace_back(lo, hi);
+		sum_min += lo + pad;
+		sum_max += hi + pad;
+		sum_extra += hi - lo;
+	}
+	std::vector<float> w;
+	for (const auto& c : c2) {
+		float v = c.second + pad;
+		if (sum_max > avail) {
+			v = c.first + pad;
+			if (sum_min < avail && sum_extra > 0)
+				v += (avail - sum_min) * (c.second - c.first) / sum_extra;
+		}
+		w.push_back(std::max(v, 1.0f));
+	}
+	return w;
+}
+} // namespace
+
+// debugging: a column narrower than ~2 characters is reported once per distinct set of widths
+static void log_narrow_columns()
+{
+	ImGuiTable* t = ImGui::GetCurrentTable();
+	if (!t)
+		return;
+	const float ch = ImGui::CalcTextSize("0").x;
+	bool narrow = false;
+	for (int i = 0; i < t->ColumnsCount; ++i)
+		narrow |= t->Columns[i].WidthGiven - 2 * t->CellPaddingX < 2.5f * ch;
+	if (!narrow || t->ColumnsCount < 2)
+		return;
+	char widths[400];
+	int n = 0;
+	for (int i = 0; i < t->ColumnsCount && n < (int)sizeof widths - 60; ++i) {
+		const ImGuiTableColumn& c = t->Columns[i];
+		n += std::snprintf(widths + n, sizeof widths - n, " %d:w=%.0f auto=%.0f wt=%.2f q=%d", i, c.WidthGiven, c.WidthAuto,
+		                   c.StretchWeight, (int)c.AutoFitQueue);
+	}
+	static std::string last;
+	if (last == widths)
+		return;
+	last = widths;
+	char line[640];
+	std::snprintf(line, sizeof line, "table  narrow cols=%d outer=%.0f frame=%d init=%d y=%.0f |%s", t->ColumnsCount,
+	              t->OuterRect.GetWidth(), ImGui::GetFrameCount(), (int)t->IsInitializing, t->OuterRect.Min.y, widths);
+	TableLog(line);
+}
+
 void Renderer::BLOCK_TABLE(const MD_BLOCK_TABLE_DETAIL* d, bool e)
 {
 	if (e) {
@@ -647,10 +794,37 @@ void Renderer::BLOCK_TABLE(const MD_BLOCK_TABLE_DETAIL* d, bool e)
 			       | ImGuiTableFlags_BordersOuterV
 			       | ImGuiTableFlags_BordersOuterH
 			       | ImGuiTableFlags_BordersInnerH;
+		const float avail = ImGui::GetContentRegionAvail().x;
 		m_table_open = ImGui::BeginTable("##md", d->col_count, flags);
+		const int index = m_table_id_counter - 1;
+		if (m_table_open && index < (int)m_table_metrics.size() && (int)m_table_metrics[index].size() == (int)d->col_count) {
+			// the starting widths come from the text, not from how it wrapped while ImGui measured the table
+			const float pad = 2 * ImGui::GetStyle().CellPadding.x;
+			const std::vector<float> w = table_weights(m_table_metrics[index], avail - pad * d->col_count, pad);
+			for (int i = 0; i < (int)d->col_count; ++i)
+				ImGui::TableSetupColumn(nullptr, ImGuiTableColumnFlags_WidthStretch, w[i]);
+		}
+		// ImGui floors a column at FramePadding.x, read when the first row builds the layout: four characters,
+		// so a drag cannot squeeze a column to one ("$2.99" a digit per line); popped again after that row.
+		// Not while the table measures itself (its first frames, columns queued for auto-fit): the floor would
+		// even out the widths the content gives, so a table keeps the layout it always had until it is dragged
+		ImGuiTable* table = m_table_open ? ImGui::GetCurrentTable() : nullptr;
+		bool settled = table && !table->IsInitializing;
+		for (int i = 0; settled && i < table->ColumnsCount; ++i)
+			settled = table->Columns[i].AutoFitQueue == 0;
+		if (settled) {
+			const ImGuiStyle& st = ImGui::GetStyle();
+			ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+			                    ImVec2(4 * ImGui::CalcTextSize("0").x + 2 * st.CellPadding.x, st.FramePadding.y));
+			m_table_min_pushed = true;
+		}
 	} else {
-		if (m_table_open)
+		end_table_min();
+		if (m_table_open) {
+			if (TableLog)
+				log_narrow_columns();
 			ImGui::EndTable();
+		}
 		m_table_open = false;
 		ImGui::PopID();
 	}
@@ -669,7 +843,17 @@ void Renderer::BLOCK_TBODY(bool e)
 
 void Renderer::BLOCK_TR(bool e)
 {
-	if (m_table_open && e) ImGui::TableNextRow();
+	if (m_table_open && e) {
+		ImGui::TableNextRow();
+		end_table_min();
+	}
+}
+
+void Renderer::end_table_min()
+{
+	if (m_table_min_pushed)
+		ImGui::PopStyleVar();
+	m_table_min_pushed = false;
 }
 
 // Non-left alignments (CENTER/RIGHT) can't be expressed directly in ImGui
@@ -712,6 +896,9 @@ void Renderer::BLOCK_TH(const MD_BLOCK_TD_DETAIL* d, bool e)
 	if (!m_table_open) return;
 	if (e) {
 		ImGui::TableNextColumn();
+		// the last span of the previous cell left its line open (SameLine): the first item here would take that cell's line
+		// start as its own, and its height with it (a gap under a cell's first line, the next span a line down)
+		ImGui::GetCurrentWindow()->DC.IsSameLine = false;
 		m_cell_align = d->align;
 		begin_aligned_cell(m_cell_align, m_cell_vtx_start, m_cell_width);
 		m_cell_run_start = m_runs.size();
@@ -726,6 +913,9 @@ void Renderer::BLOCK_TD(const MD_BLOCK_TD_DETAIL* d, bool e)
 	if (!m_table_open) return;
 	if (e) {
 		ImGui::TableNextColumn();
+		// the last span of the previous cell left its line open (SameLine): the first item here would take that cell's line
+		// start as its own, and its height with it (a gap under a cell's first line, the next span a line down)
+		ImGui::GetCurrentWindow()->DC.IsSameLine = false;
 		m_cell_align = d->align;
 		begin_aligned_cell(m_cell_align, m_cell_vtx_start, m_cell_width);
 		m_cell_run_start = m_runs.size();
@@ -2170,6 +2360,20 @@ int Renderer::print(const char* str, const char* str_end)
 	if (ownMargin)
 		ImGui::Indent(m_fold_margin);
 	load_document_fold();
+	m_table_metrics.clear();
+	if ((m_md.flags & MD_FLAG_TABLES) && memchr(str, '|', (size_t)(str_end - str))) {
+		// measured once per text and font size, not every frame
+		static std::unordered_map<ImGuiID, TableMetrics> cache;
+		const float size = ImGui::GetFontSize();
+		const ImGuiID key = ImHashStr(str, (size_t)(str_end - str), ImHashData(&size, sizeof size));
+		auto it = cache.find(key);
+		if (it == cache.end()) {
+			if (cache.size() > 512)
+				cache.clear();
+			it = cache.emplace(key, measure_tables(str, str_end, m_md.flags)).first;
+		}
+		m_table_metrics = it->second;
+	}
 	int result = md_parse(str, (MD_SIZE)(str_end - str), &m_md, this);
 	save_document_fold();
 	if (ownMargin)
@@ -2594,11 +2798,14 @@ void Renderer::update_selection(ImGuiID fragmentId)
 			select_at(fragmentId, offset_at(mouse), 1);
 		ImGui::OpenPopup("##rich_md_selection_menu");
 	}
-	if (m_selection_fragment == fragmentId && ImGui::IsWindowFocused() && !g.IO.WantTextInput) {
+	// a multiline field with nothing selected has no copy of its own: the chord copies the text selected here
+	const bool idleField = g.IO.WantTextInput && g.ActiveId != 0 && g.InputTextState.ID == g.ActiveId
+	                       && (g.InputTextState.Flags & ImGuiInputTextFlags_Multiline) && !g.InputTextState.HasSelection();
+	if (m_selection_fragment == fragmentId && ((ImGui::IsWindowFocused() && !g.IO.WantTextInput) || idleField)) {
 		if (m_selection_anchor != m_selection_focus
 			&& ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_C, ImGuiInputFlags_None))
 			ImGui::SetClipboardText(selected_text().c_str());
-		if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_A, ImGuiInputFlags_None))
+		if (!idleField && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_A, ImGuiInputFlags_None))
 			select_all(fragmentId);
 	}
 	show_selection_menu(fragmentId);

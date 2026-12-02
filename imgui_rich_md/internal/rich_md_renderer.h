@@ -325,6 +325,10 @@ private:
 	//table state
 	int m_table_id_counter = 0;  // reset in print(); incremented per table for unique PushID
 	bool m_table_open = false;   // BeginTable() succeeded for the current table
+	// per table of the text, per column: {longest word, longest line} in pixels, measured before the parse
+	std::vector<std::vector<std::pair<float, float>>> m_table_metrics;
+	bool m_table_min_pushed = false; // the FramePadding that sets the column minimum is on the style stack
+	void end_table_min();
 	// Per-cell alignment state, used while rendering a TH/TD whose
 	// align is CENTER or RIGHT. The cell opens a BeginGroup(), notes
 	// the drawlist vertex count, and on exit computes the content
